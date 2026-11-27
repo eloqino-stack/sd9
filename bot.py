@@ -7,18 +7,20 @@ import os
 from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ChatMemberUpdated
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.client.default import DefaultBotProperties
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 BOT_TOKEN = "9028414003:AAF8K3UY6FE2xHYO69Js1bNvqkq4xBBcsGs"
-ADMIN_ID = 5171953150  # ЗАМЕНИ НА СВОЙ TELEGRAM ID
+ADMIN_ID = 5171953150
 CHANNEL_ID = "@TUT_BOTES"
 DB_NAME = "bot_database.db"
 
 # ============================================================
-# БАЗА ДАННЫХ (In-Memory для демо, но лучше SQLite)
+# БАЗА ДАННЫХ
 # ============================================================
 DB_DATA = {
     "usernames": {
@@ -82,14 +84,18 @@ DB_DATA = {
     }
 }
 
-# ============================================================
-# ИНИЦИАЛИЗАЦИЯ БОТА
-# ============================================================
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
 # ============================================================
-# РАБОТА С БАЗОЙ ДАННЫХ (SQLITE)
+# FSM СОСТОЯНИЯ ДЛЯ АДМИНКИ
+# ============================================================
+class AdminStates(StatesGroup):
+    waiting_give_sub = State()
+    waiting_broadcast = State()
+
+# ============================================================
+# БАЗА ДАННЫХ SQLITE
 # ============================================================
 async def init_db():
     async with aiosqlite.connect(DB_NAME) as db:
@@ -122,6 +128,11 @@ async def update_user(user_id, **kwargs):
             await db.execute(f"UPDATE users SET {key} = ? WHERE user_id = ?", (value, user_id))
         await db.commit()
 
+async def get_all_users():
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT user_id FROM users") as cursor:
+            return await cursor.fetchall()
+
 # ============================================================
 # ПРОВЕРКА ПОДПИСКИ И ЛИМИТОВ
 # ============================================================
@@ -138,23 +149,19 @@ async def check_limit(user_id):
     user = await get_user(user_id)
     today = datetime.now().strftime("%Y-%m-%d")
     
-    # Сброс лимита, если новый день
     if user['last_request_date'] != today:
         await update_user(user_id, requests_today=0, last_request_date=today)
         user['requests_today'] = 0
 
-    # Проверка подписки
     if user['sub_type'] == 'none':
         return False, "У вас нет активной подписки."
 
-    # Проверка срока действия
     if user['sub_expires']:
         expire_date = datetime.strptime(user['sub_expires'], "%Y-%m-%d %H:%M:%S")
         if datetime.now() > expire_date:
             await update_user(user_id, sub_type='none', sub_expires=None)
             return False, "Срок действия вашей подписки истек."
 
-    # Проверка лимита запросов
     limits = {"standard": 30, "vip": 50}
     limit = limits.get(user['sub_type'], 0)
     
@@ -200,10 +207,24 @@ def sub_menu():
 
 def admin_menu():
     builder = InlineKeyboardBuilder()
-    builder.button(text="Выдать Standard", callback_data="adm_give_std")
-    builder.button(text="Выдать VIP", callback_data="adm_give_vip")
     builder.button(text="Статистика", callback_data="adm_stats")
-    builder.adjust(1)
+    builder.button(text="Выдать подписку", callback_data="adm_give_sub")
+    builder.button(text="Забрать подписку", callback_data="adm_remove_sub")
+    builder.button(text="Рассылка", callback_data="adm_broadcast")
+    builder.adjust(2, 2)
+    return builder.as_markup()
+
+def cancel_menu():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Отмена", callback_data="admin_cancel")
+    return builder.as_markup()
+
+def admin_sub_choose():
+    builder = InlineKeyboardBuilder()
+    builder.button(text="Standard", callback_data="adm_give_standard")
+    builder.button(text="VIP", callback_data="adm_give_vip")
+    builder.button(text="Назад", callback_data="admin_panel")
+    builder.adjust(2)
     return builder.as_markup()
 
 # ============================================================
@@ -214,19 +235,17 @@ async def cmd_start(message: Message):
     user_id = message.from_user.id
     args = message.text.split()
     
-    # Обработка реферальной ссылки
     if len(args) > 1 and args[1].startswith("ref_"):
         try:
             referrer_id = int(args[1].split("_")[1])
             if referrer_id != user_id:
                 user = await get_user(user_id)
-                if user['ref_id'] is None:  # Если еще не привязан
+                if user['ref_id'] is None:
                     await update_user(user_id, ref_id=referrer_id)
                     ref_user = await get_user(referrer_id)
                     new_count = ref_user['ref_count'] + 1
                     await update_user(referrer_id, ref_count=new_count)
                     
-                    # Проверка наград за рефералов
                     if new_count == 15:
                         await bot.send_message(referrer_id, "Поздравляем! Вы пригласили 15 друзей и получаете Standard на 3 дня!")
                         await update_user(referrer_id, sub_type='standard', sub_expires=(datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d %H:%M:%S"))
@@ -238,7 +257,6 @@ async def cmd_start(message: Message):
 
     await get_user(user_id)
     
-    # Проверка подписки на канал
     is_subscribed = await check_subscription(user_id)
     if not is_subscribed:
         builder = InlineKeyboardBuilder()
@@ -274,7 +292,7 @@ async def main_menu_callback(call: CallbackQuery):
 async def profile_callback(call: CallbackQuery):
     user = await get_user(call.from_user.id)
     sub_status = "Нет"
-    if user['sub_type'] != 'none':
+    if user['sub_type'] != 'none' and user['sub_expires']:
         expire = datetime.strptime(user['sub_expires'], "%Y-%m-%d %H:%M:%S").strftime("%d.%m.%Y %H:%M")
         sub_status = f"{user['sub_type'].upper()} (до {expire})"
     
@@ -318,7 +336,6 @@ async def search_type_callback(call: CallbackQuery):
         f"Введите данные для поиска ({search_type}).\n\nОтправьте сообщение в чат.",
         reply_markup=back_menu()
     )
-    # Здесь можно сохранять состояние ожидания ввода, но для простоты сделаем проверку в @dp.message
 
 @dp.callback_query(F.data == "subscription")
 async def subscription_callback(call: CallbackQuery):
@@ -350,29 +367,24 @@ async def handle_search(message: Message):
     text = message.text.strip()
     user = await get_user(user_id)
     
-    # Логика поиска
     result_text = None
     
-    # Поиск по номеру
     digits = re.sub(r"\D", "", text)
     if len(digits) >= 10 and not result_text:
         key = "7" + digits[1:] if len(digits) == 11 and digits.startswith("8") else digits
         if key in DB_DATA["phones"]:
             result_text = render_phone(key)
 
-    # Поиск по юзернейму
     if text.startswith("@") or (re.fullmatch(r"[A-Za-z0-9_]{4,32}", text) and not result_text):
         key = text.lstrip("@").lower()
         if key in DB_DATA["usernames"]:
             result_text = render_username(key)
 
-    # Поиск по email
     if "@" in text and not result_text and "." in text:
         if text in DB_DATA["emails"]:
             result_text = f"Найдено по email:\nФИО: {DB_DATA['emails'][text]['fio']}\nТелефон: {DB_DATA['emails'][text]['phone']}"
 
     if result_text:
-        # Обновление лимита
         today = datetime.now().strftime("%Y-%m-%d")
         if user['last_request_date'] != today:
             await update_user(user_id, requests_today=1, last_request_date=today)
@@ -426,7 +438,7 @@ def render_phone(key: str):
     return "\n".join(L)
 
 # ============================================================
-# АДМИН-ПАНЕЛЬ
+# АДМИН-ПАНЕЛЬ (РАСШИРЕННАЯ)
 # ============================================================
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
@@ -434,12 +446,127 @@ async def cmd_admin(message: Message):
         return
     await message.answer("Админ-панель:", reply_markup=admin_menu())
 
-@dp.callback_query(F.data == "adm_give_std")
-async def adm_give_std(call: CallbackQuery):
+@dp.callback_query(F.data == "admin_panel")
+async def admin_panel_callback(call: CallbackQuery):
     if call.from_user.id != ADMIN_ID: return
-    await call.message.answer("Введите ID пользователя и срок действия (в днях) через пробел.\nПример: 123456789 30")
-    # (Обработку ввода можно добавить через FSM, но для простоты оставим так)
+    await call.message.edit_text("Админ-панель:", reply_markup=admin_menu())
 
+@dp.callback_query(F.data == "admin_cancel")
+async def admin_cancel_callback(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if call.from_user.id != ADMIN_ID: return
+    await call.message.edit_text("Действие отменено.", reply_markup=admin_menu())
+
+@dp.callback_query(F.data == "adm_stats")
+async def adm_stats(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID: return
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT COUNT(*) FROM users") as cursor:
+            total = (await cursor.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM users WHERE sub_type != 'none'") as cursor:
+            with_sub = (await cursor.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM users WHERE sub_type = 'standard'") as cursor:
+            std = (await cursor.fetchone())[0]
+        async with db.execute("SELECT COUNT(*) FROM users WHERE sub_type = 'vip'") as cursor:
+            vip = (await cursor.fetchone())[0]
+
+    text = (
+        f"<b>Статистика бота</b>\n\n"
+        f"Всего пользователей: {total}\n"
+        f"С активной подпиской: {with_sub}\n"
+        f"Standard: {std}\n"
+        f"VIP: {vip}\n"
+    )
+    await call.message.edit_text(text, reply_markup=back_menu())
+
+@dp.callback_query(F.data == "adm_give_sub")
+async def adm_give_sub(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID: return
+    await call.message.edit_text("Выберите тип подписки для выдачи:", reply_markup=admin_sub_choose())
+
+@dp.callback_query(F.data.startswith("adm_give_"))
+async def adm_give_sub_choose(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID: return
+    sub_type = call.data.replace("adm_give_", "")
+    await state.update_data(sub_type=sub_type)
+    await state.set_state(AdminStates.waiting_give_sub)
+    await call.message.edit_text(
+        f"Введите ID пользователя и количество дней через пробел.\n"
+        f"Пример: <code>123456789 30</code>",
+        reply_markup=cancel_menu()
+    )
+
+@dp.message(AdminStates.waiting_give_sub)
+async def process_give_sub(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID: return
+    try:
+        parts = message.text.split()
+        target_id = int(parts[0])
+        days = int(parts[1])
+        
+        data = await state.get_data()
+        sub_type = data['sub_type']
+        
+        expire_date = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        await get_user(target_id) # Убедимся, что юзер есть в БД
+        await update_user(target_id, sub_type=sub_type, sub_expires=expire_date)
+        
+        await message.answer(f"Пользователю <code>{target_id}</code> успешно выдан {sub_type.upper()} на {days} дн.", reply_markup=admin_menu())
+        await bot.send_message(target_id, f"Вам выдана подписка {sub_type.upper()} на {days} дн.")
+    except Exception as e:
+        await message.answer("Ошибка. Проверьте формат ввода (ID и дни через пробел).", reply_markup=admin_menu())
+    await state.clear()
+
+@dp.callback_query(F.data == "adm_remove_sub")
+async def adm_remove_sub(call: CallbackQuery):
+    if call.from_user.id != ADMIN_ID: return
+    await call.message.edit_text(
+        "Введите ID пользователя, у которого нужно забрать подписку:",
+        reply_markup=cancel_menu()
+    )
+    await state_set_remove(call)
+
+async def state_set_remove(call: CallbackQuery):
+    # Просто ждем ввода ID в следующем текстовом сообщении
+    pass
+
+@dp.message(F.text.regexp(r"^\d+$"))
+async def process_remove_sub(message: Message):
+    if message.from_user.id != ADMIN_ID: return
+    target_id = int(message.text)
+    user = await get_user(target_id)
+    if user['sub_type'] != 'none':
+        await update_user(target_id, sub_type='none', sub_expires=None)
+        await message.answer(f"Подписка пользователя <code>{target_id}</code> аннулирована.", reply_markup=admin_menu())
+    else:
+        await message.answer("У этого пользователя и так нет подписки.", reply_markup=admin_menu())
+
+@dp.callback_query(F.data == "adm_broadcast")
+async def adm_broadcast(call: CallbackQuery, state: FSMContext):
+    if call.from_user.id != ADMIN_ID: return
+    await state.set_state(AdminStates.waiting_broadcast)
+    await call.message.edit_text("Введите текст для рассылки всем пользователям:", reply_markup=cancel_menu())
+
+@dp.message(AdminStates.waiting_broadcast)
+async def process_broadcast(message: Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID: return
+    text_to_send = message.text
+    users = await get_all_users()
+    success = 0
+    failed = 0
+    await message.answer("Рассылка запущена...")
+    for u in users:
+        try:
+            await bot.send_message(u[0], text_to_send)
+            success += 1
+        except Exception:
+            failed += 1
+    await message.answer(f"Рассылка завершена.\nУспешно: {success}\nОшибок: {failed}", reply_markup=admin_menu())
+    await state.clear()
+
+# ============================================================
+# ЗАПУСК
+# ============================================================
 async def main():
     await init_db()
     print("Бот запущен...")
