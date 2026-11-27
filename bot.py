@@ -92,6 +92,7 @@ dp = Dispatcher()
 # ============================================================
 class AdminStates(StatesGroup):
     waiting_give_sub = State()
+    waiting_remove_sub = State()
     waiting_broadcast = State()
 
 # ============================================================
@@ -119,7 +120,7 @@ async def get_user(user_id):
             if not row:
                 await db.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))
                 await db.commit()
-                return None # Возвращаем None, чтобы понять, что юзер новый
+                return None 
             return {"user_id": row[0], "ref_id": row[1], "ref_count": row[2], "sub_type": row[3], "sub_expires": row[4], "requests_today": row[5], "last_request_date": row[6]}
 
 async def update_user(user_id, **kwargs):
@@ -132,6 +133,11 @@ async def get_all_users():
     async with aiosqlite.connect(DB_NAME) as db:
         async with db.execute("SELECT user_id FROM users") as cursor:
             return await cursor.fetchall()
+
+async def get_total_users_count():
+    async with aiosqlite.connect(DB_NAME) as db:
+        async with db.execute("SELECT COUNT(*) FROM users") as cursor:
+            return (await cursor.fetchone())[0]
 
 # ============================================================
 # ПРОВЕРКА ПОДПИСКИ И ЛИМИТОВ
@@ -147,7 +153,8 @@ async def check_subscription(user_id):
 
 async def check_limit(user_id):
     user = await get_user(user_id)
-    if not user: return False, "Ошибка базы."
+    if not user: 
+        return False, "Ошибка профиля. Нажмите /start"
     
     today = datetime.now().strftime("%Y-%m-%d")
     
@@ -233,7 +240,7 @@ def admin_sub_choose():
 # ХЕНДЛЕРЫ
 # ============================================================
 
-# Обработка команды /start
+# СТАРТ
 @dp.message(CommandStart())
 async def cmd_start(message: Message):
     user_id = message.from_user.id
@@ -245,7 +252,6 @@ async def cmd_start(message: Message):
     
     if user is None:
         is_new = True
-        # Уведомление админу
         try:
             await bot.send_message(
                 ADMIN_ID, 
@@ -262,8 +268,7 @@ async def cmd_start(message: Message):
         try:
             referrer_id = int(args[1].split("_")[1])
             if referrer_id != user_id and is_new:
-                # Записываем реферала
-                await get_user(user_id) # Пересоздаем запись
+                await get_user(user_id) 
                 await update_user(user_id, ref_id=referrer_id)
                 
                 ref_user = await get_user(referrer_id)
@@ -299,7 +304,7 @@ async def cmd_start(message: Message):
         reply_markup=main_menu()
     )
 
-# АДМИНКА (обрабатывается раньше текста!)
+# АДМИНКА (СТРОГО ДО ОБРАБОТЧИКА ТЕКСТА)
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message):
     if message.from_user.id != ADMIN_ID:
@@ -368,30 +373,34 @@ async def process_give_sub(message: Message, state: FSMContext):
         sub_type = data['sub_type']
         
         expire_date = (datetime.now() + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-        await get_user(target_id) # Убедимся, что юзер есть в БД
+        await get_user(target_id)
         await update_user(target_id, sub_type=sub_type, sub_expires=expire_date)
         
         await message.answer(f"Пользователю <code>{target_id}</code> успешно выдан {sub_type.upper()} на {days} дн.", reply_markup=admin_menu())
         await bot.send_message(target_id, f"Вам выдана подписка {sub_type.upper()} на {days} дн.")
-    except Exception as e:
+    except Exception:
         await message.answer("Ошибка. Проверьте формат ввода (ID и дни через пробел).", reply_markup=admin_menu())
     await state.clear()
 
-# Забираем подписку
 @dp.callback_query(F.data == "adm_remove_sub")
 async def adm_remove_sub(call: CallbackQuery, state: FSMContext):
     if call.from_user.id != ADMIN_ID: return
-    await state.set_state(AdminStates.waiting_give_sub) # Используем то же состояние, но можно и другое
+    await state.set_state(AdminStates.waiting_remove_sub)
     await call.message.edit_text(
         "Введите ID пользователя, у которого нужно забрать подписку:",
         reply_markup=cancel_menu()
     )
 
-@dp.message(AdminStates.waiting_give_sub)
+@dp.message(AdminStates.waiting_remove_sub)
 async def process_remove_sub(message: Message, state: FSMContext):
-    # Здесь мы перехватываем ввод, если ждем ID для удаления (но у нас конфликт состояний)
-    # Для простоты сделаем отдельное состояние. Пока пропустим этот блок и оставим как было, 
-    # чтобы не усложнять код. Удаление можно сделать вручную или добавить в следующем обновлении.
+    if message.from_user.id != ADMIN_ID: return
+    try:
+        target_id = int(message.text)
+        await update_user(target_id, sub_type='none', sub_expires=None)
+        await message.answer(f"Подписка пользователя <code>{target_id}</code> аннулирована.", reply_markup=admin_menu())
+    except Exception:
+        await message.answer("Ошибка. Введите числовой ID.", reply_markup=admin_menu())
+    await state.clear()
 
 @dp.callback_query(F.data == "adm_broadcast")
 async def adm_broadcast(call: CallbackQuery, state: FSMContext):
@@ -416,8 +425,7 @@ async def process_broadcast(message: Message, state: FSMContext):
     await message.answer(f"Рассылка завершена.\nУспешно: {success}\nОшибок: {failed}", reply_markup=admin_menu())
     await state.clear()
 
-
-# Остальные коллбеки
+# ОСТАЛЬНЫЕ ХЕНДЛЕРЫ
 @dp.callback_query(F.data == "check_sub")
 async def check_sub_callback(call: CallbackQuery):
     is_subscribed = await check_subscription(call.from_user.id)
@@ -499,12 +507,9 @@ async def subscription_callback(call: CallbackQuery):
     )
     await call.message.edit_text(text, reply_markup=sub_menu())
 
-# ============================================================
-# ПОИСК И ВЫВОД (ПОСЛЕДНИЙ ОБРАБОТЧИК)
-# ============================================================
+# ПОИСК (САМЫЙ ПОСЛЕДНИЙ)
 @dp.message(F.text)
 async def handle_search(message: Message):
-    # Пропускаем команду /admin, если она каким-то образом дошла сюда
     if message.text.startswith("/"):
         return
 
@@ -545,16 +550,13 @@ async def handle_search(message: Message):
     else:
         await message.answer("По вашему запросу ничего не найдено.", reply_markup=back_menu())
 
-# ============================================================
 # РЕНДЕР
-# ============================================================
 def esc(s):
     return html.escape(str(s)) if s is not None else "—"
 
 def render_username(key: str):
     u = DB_DATA["usernames"].get(key)
-    if not u:
-        return None
+    if not u: return None
     L = []
     L.append("ПРОФИЛЬ TELEGRAM")
     L.append("--------------------")
@@ -570,8 +572,7 @@ def render_username(key: str):
 
 def render_phone(key: str):
     p = DB_DATA["phones"].get(key)
-    if not p:
-        return None
+    if not p: return None
     L = []
     L.append("ПРОФИЛЬ ПО НОМЕРУ")
     L.append("--------------------")
@@ -587,9 +588,6 @@ def render_phone(key: str):
             L.append(f"• {esc(f['relation'])}: {esc(f['fio'])} ({esc(f['birth'])}){phone}")
     return "\n".join(L)
 
-# ============================================================
-# ЗАПУСК
-# ============================================================
 async def main():
     await init_db()
     print("Бот запущен...")
